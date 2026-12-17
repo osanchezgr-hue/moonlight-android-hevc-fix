@@ -48,9 +48,35 @@ public class MediaCodecHelper {
     public static final boolean SHOULD_BYPASS_SOFTWARE_BLOCK =
             Build.HARDWARE.equals("ranchu") || Build.HARDWARE.equals("cheets") || Build.BRAND.equals("Android-x86");
 
+    private static boolean isAmlogicRfiSafe = false;
+    // Controls how low-latency decoder options are applied on affected Amlogic
+    // HEVC decoders (the "low-latency fix"). Set from user preferences before
+    // decoder configuration. Values mirror PreferenceConfiguration.LOW_LATENCY_FIX_MODE_*.
+    // Defaults to SAFE to preserve the fork's established anti-freeze behavior.
+    public static final int LL_FIX_MODE_SAFE = 0;
+    public static final int LL_FIX_MODE_KEY_LOW_LATENCY = 1;
+    public static final int LL_FIX_MODE_VDEC_LOWLATENCY = 2;
+    public static final int LL_FIX_MODE_VENDOR_LOW_LATENCY = 3;
+    public static final int LL_FIX_MODE_OFF = 4;
+    public static final int LL_FIX_MODE_COMBINED = 5;
+    private static volatile int hevcLowLatencyFixMode = LL_FIX_MODE_SAFE;
     private static boolean isLowEndSnapdragon = false;
     private static boolean isAdreno620 = false;
     private static boolean initialized = false;
+    // Device model aliases for Xiaomi TV Stick 4K family:
+    // - MDZ-33-AA: Xiaomi TV Stick 4K (2nd Gen)
+    // - MiTV-AFMU1: Xiaomi TV Stick 4K (2nd Gen) firmware/device alias
+    // - MiTV-AYFR0: Xiaomi Mi TV Box S 3rd gen
+    // - Box 4K V2 / HPH: Homatics Box 4K Pro V2
+    private static final String[] HEVC_LOW_LATENCY_BROKEN_MODEL_PATTERNS = {
+            "MDZ-33-AA",
+            "MDZ-32-AA",    
+            "MiTV-AFMU1",
+            "MiTV-AYFR0",
+            "MiTV-AFMU0",
+            "Box 4K V2",
+            "HPH"
+    };
 
     static {
         directSubmitPrefixes = new LinkedList<>();
@@ -328,18 +354,13 @@ public class MediaCodecHelper {
             // do this for Fire TV devices.
             whitelistedHevcDecoders.add("omx.amlogic");
 
-            // Fire TV 3 seems to produce random artifacts on HEVC streams after packet loss.
-            // Enabling RFI turns these artifacts into full decoder output hangs, so let's not enable
-            // that for Fire OS 6 Amlogic devices. We will leave HEVC enabled because that's the only
-            // way these devices can hit 4K. Hopefully this is just a problem with the BSP used in
-            // the Fire OS 6 Amlogic devices, so we will leave this enabled for Fire OS 7+.
-            //
-            // Apart from a few TV models, the main Amlogic-based Fire TV devices are the Fire TV
-            // Cubes and Fire TV 3. This check will exclude the Fire TV 3 and Fire TV Cube 1, but
-            // allow the newer Fire TV Cubes to use HEVC RFI.
+            // Amlogic HEVC decoders are known to produce random artifacts and decoder hangs
+            // when HEVC RFI is enabled and packet loss occurs on many Android TV devices.
+            // However, Fire TV Cubes on Fire OS 7+ (Android 8+) have been confirmed working
+            // with HEVC RFI, so we'll enable it for those devices only.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                refFrameInvalidationHevcPrefixes.add("omx.amlogic");
-                refFrameInvalidationHevcPrefixes.add("c2.amlogic");
+                isAmlogicRfiSafe = true;
+                LimeLog.info("Enabling Amlogic HEVC RFI on Fire OS 7+ device");
             }
         }
 
@@ -492,10 +513,146 @@ public class MediaCodecHelper {
                 !isAdreno620;
     }
 
+    private static boolean isHevcLowLatencyBrokenModel(String model) {
+        if (model == null) {
+            return false;
+        }
+
+        for (String pattern : HEVC_LOW_LATENCY_BROKEN_MODEL_PATTERNS) {
+            if (model.equalsIgnoreCase(pattern)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static boolean isHevcLowLatencyBrokenAmlogicDecoder(MediaCodecInfo decoderInfo) {
+        return decoderInfo != null
+                && "c2.amlogic.hevc.decoder".equalsIgnoreCase(decoderInfo.getName())
+                && (isHevcLowLatencyBrokenModel(Build.MODEL)
+                    || isHevcLowLatencyBrokenModel(Build.DEVICE));
+    }
+
+    // Called before decoder configuration to apply the user's preference.
+    // SAFE suppresses all low-latency options on affected Amlogic devices.
+    // The three test modes each enable exactly one low-latency option so the
+    // toxic one can be identified by bisection. OFF restores the full upstream
+    // option ladder (which may cause freezes / black screens on some firmware).
+    public static void setHevcLowLatencyFixMode(int mode) {
+        hevcLowLatencyFixMode = mode;
+        LimeLog.info("Amlogic HEVC low-latency fix mode set to " + getHevcLowLatencyFixModeName() + " by preference");
+    }
+
+    public static String getHevcLowLatencyFixModeName() {
+        switch (hevcLowLatencyFixMode) {
+            case LL_FIX_MODE_KEY_LOW_LATENCY:
+                return "KEY_LOW_LATENCY only";
+            case LL_FIX_MODE_VDEC_LOWLATENCY:
+                return "vdec-lowlatency only";
+            case LL_FIX_MODE_VENDOR_LOW_LATENCY:
+                return "vendor.low-latency.enable only";
+            case LL_FIX_MODE_COMBINED:
+                return "vdec-lowlatency + vendor.low-latency.enable";
+            case LL_FIX_MODE_OFF:
+                return "disabled (full upstream ladder)";
+            case LL_FIX_MODE_SAFE:
+            default:
+                return "safe (no low-latency options)";
+        }
+    }
+
+    // Fallback for the bisection test modes: if configure() rejected the single
+    // low-latency option on try 0, retry with realtime priority only before
+    // giving up on low-latency options entirely.
+    private static boolean applyPriorityOnlyFallback(MediaFormat videoFormat, int tryNumber) {
+        if (tryNumber == 1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            LimeLog.info("LL fix bisection: falling back to realtime priority only");
+            videoFormat.setInteger(MediaFormat.KEY_PRIORITY, 0);
+            return true;
+        }
+        return false;
+    }
+
     public static boolean setDecoderLowLatencyOptions(MediaFormat videoFormat, MediaCodecInfo decoderInfo, int tryNumber) {
-        if ("video/hevc".equals(videoFormat.getString(MediaFormat.KEY_MIME))) {
-    return false;
-}
+        boolean isAffectedHevcDecoder =
+                "video/hevc".equals(videoFormat.getString(MediaFormat.KEY_MIME))
+                        && isHevcLowLatencyBrokenAmlogicDecoder(decoderInfo);
+
+        if (isAffectedHevcDecoder) {
+            switch (hevcLowLatencyFixMode) {
+                case LL_FIX_MODE_OFF:
+                    // Fix disabled: fall through to the normal upstream option
+                    // ladder below, exactly as if this were an unaffected device.
+                    LimeLog.info("LL fix disabled: using full upstream low-latency ladder (try " + tryNumber + ")");
+                    break;
+
+                case LL_FIX_MODE_KEY_LOW_LATENCY:
+                    // Bisection: only the official Android 11+ low latency option.
+                    if (tryNumber == 0) {
+                        LimeLog.info("LL fix bisection: trying KEY_LOW_LATENCY only");
+                        videoFormat.setInteger("low-latency", 1);
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            videoFormat.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                        }
+                        return true;
+                    }
+                    return applyPriorityOnlyFallback(videoFormat, tryNumber);
+
+                case LL_FIX_MODE_VDEC_LOWLATENCY:
+                    // Bisection: only the legacy ACodec vdec-lowlatency option.
+                    if (tryNumber == 0) {
+                        LimeLog.info("LL fix bisection: trying vdec-lowlatency only");
+                        videoFormat.setInteger("vdec-lowlatency", 1);
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            videoFormat.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                        }
+                        return true;
+                    }
+                    return applyPriorityOnlyFallback(videoFormat, tryNumber);
+
+                case LL_FIX_MODE_VENDOR_LOW_LATENCY:
+                    // Bisection: only the Amlogic vendor extension. Vendor-defined
+                    // format keys require Android 8.0+.
+                    if (tryNumber == 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        LimeLog.info("LL fix bisection: trying vendor.low-latency.enable only");
+                        videoFormat.setInteger("vendor.low-latency.enable", 1);
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            videoFormat.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                        }
+                        return true;
+                    }
+                    return applyPriorityOnlyFallback(videoFormat, tryNumber);
+
+                case LL_FIX_MODE_COMBINED:
+                    // Both options confirmed individually working on the Homatics Box 4K Pro V2
+                    // (S905X5M-J) firmware; KEY_LOW_LATENCY is the one that breaks playback there.
+                    if (tryNumber == 0) {
+                        LimeLog.info("LL fix: using vdec-lowlatency + vendor.low-latency.enable (no KEY_LOW_LATENCY)");
+                        videoFormat.setInteger("vdec-lowlatency", 1);
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            videoFormat.setInteger("vendor.low-latency.enable", 1);
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            videoFormat.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                        }
+                        return true;
+                    }
+                    return applyPriorityOnlyFallback(videoFormat, tryNumber);
+
+                case LL_FIX_MODE_SAFE:
+                default:
+                    // Low-latency options break HEVC playback on affected Amlogic-based TV sticks,
+                    // but realtime codec priority may still improve decoding stability.
+                    if (tryNumber == 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        LimeLog.info("Using realtime HEVC priority without low-latency options on affected Devices");
+                        videoFormat.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                        return true;
+                    }
+                    return false;
+            }
+        }
+
         // Options here should be tried in the order of most to least risky. The decoder will use
         // the first MediaFormat that doesn't fail in configure().
 
@@ -677,22 +834,35 @@ public class MediaCodecHelper {
         return isDecoderInList(refFrameInvalidationAvcPrefixes, decoderName);
     }
 
-public static boolean decoderSupportsRefFrameInvalidationHevc(MediaCodecInfo decoderInfo) {
-    // HEVC decoders seem to universally support RFI, but it can have huge latency penalties
-    // for some decoders due to the number of references frames being > 1. Old Amlogic
-    // decoders are known to have this problem.
-    //
-    // If the decoder supports FEATURE_LowLatency or any vendor low latency option,
-    // we will use that as an indication that it can handle HEVC RFI without excessively
-    // buffering frames.
-    if (decoderSupportsAndroidRLowLatency(decoderInfo, "video/hevc") ||
-            decoderSupportsKnownVendorLowLatencyOption(decoderInfo.getName())) {
-        LimeLog.info("Enabling HEVC RFI based on low latency option support");
-        return true;
-    }
+    public static boolean decoderSupportsRefFrameInvalidationHevc(MediaCodecInfo decoderInfo) {
+        // HEVC decoders seem to universally support RFI, but it can have huge latency penalties
+        // for some decoders due to the number of references frames being > 1. Old Amlogic
+        // decoders are known to have this problem.
+        //
+        // If the decoder supports FEATURE_LowLatency or any vendor low latency option,
+        // we will use that as an indication that it can handle HEVC RFI without excessively
+        // buffering frames.
+        if (decoderSupportsAndroidRLowLatency(decoderInfo, "video/hevc") ||
+                decoderSupportsKnownVendorLowLatencyOption(decoderInfo.getName())) {
+            if (!isDecoderInList(amlogicDecoderPrefixes, decoderInfo.getName())) {
+                LimeLog.info("Enabling HEVC RFI based on low latency option support");
+                return true;
+            }
+            else if (isAmlogicRfiSafe) {
+                // This Amlogic device has been identified as safe for HEVC RFI
+                // (e.g., Amazon Fire TV devices on Fire OS 7+).
+                LimeLog.info("Enabling HEVC RFI on confirmed-safe Amlogic device");
+                return true;
+            }
+            else {
+                // Amlogic HEVC decoders commonly produce artifacts and hangs when
+                // HEVC RFI is used after packet loss.
+                LimeLog.info("Not enabling HEVC RFI on unconfirmed Amlogic decoder: " + decoderInfo.getName());
+            }
+        }
 
-    return isDecoderInList(refFrameInvalidationHevcPrefixes, decoderInfo.getName());
-}
+        return isDecoderInList(refFrameInvalidationHevcPrefixes, decoderInfo.getName());
+    }
 
     public static boolean decoderSupportsRefFrameInvalidationAv1(MediaCodecInfo decoderInfo) {
         // We'll use the same heuristics as HEVC for now

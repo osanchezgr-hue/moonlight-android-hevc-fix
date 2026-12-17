@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.jcodec.codecs.h264.H264Utils;
@@ -28,6 +29,7 @@ import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.media.MediaCodec.BufferInfo;
 import android.media.MediaCodec.CodecException;
+import android.net.TrafficStats;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -39,9 +41,9 @@ import android.view.SurfaceHolder;
 
 public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements Choreographer.FrameCallback {
 
-    private static final boolean USE_FRAME_RENDER_TIME = false;
+    private static final boolean USE_FRAME_RENDER_TIME = true;
     private static final boolean FRAME_RENDER_TIME_ONLY = USE_FRAME_RENDER_TIME && false;
-
+    
     // Used on versions < 5.0
     private ByteBuffer[] legacyInputBuffers;
 
@@ -78,7 +80,19 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private String glRenderer;
     private boolean foreground = true;
     private PerfOverlayListener perfListener;
+    private long lastCodecRenderTimeNanos;
 
+    private volatile boolean affectedAmlogicHevcDecoder;
+    private volatile long lastVideoInputQueuedMs;
+    private volatile long lastVideoOutputDequeuedMs;
+    private volatile long lastVideoInputResumeMs;
+    private volatile long lastSilentStallRecoveryMs;
+    private volatile boolean watchdogRecoveryRequested;
+    
+    private static final long AMLOGIC_HEVC_STALL_TIMEOUT_MS = 5000;
+    private static final long AMLOGIC_HEVC_ACTIVE_INPUT_WINDOW_MS = 1000;
+    private static final long AMLOGIC_HEVC_RECOVERY_COOLDOWN_MS = 10000;
+    
     private static final int CR_MAX_TRIES = 10;
     private static final int CR_RECOVERY_TYPE_NONE = 0;
     private static final int CR_RECOVERY_TYPE_FLUSH = 1;
@@ -127,6 +141,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private int numVpsIn;
     private int numFramesIn;
     private int numFramesOut;
+    private long lastNetDataBytes;
 
     private MediaCodecInfo findAvcDecoder() {
         MediaCodecInfo decoder = MediaCodecHelper.findProbableSafeDecoder("video/avc", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
@@ -558,6 +573,13 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         // Start the decoder
         videoDecoder.start();
 
+        // A decoder start/restart creates a new decode timeline.
+        // The output-stall watchdog is armed when real video input begins.
+        lastVideoInputQueuedMs = 0;
+        lastVideoOutputDequeuedMs = 0;
+        lastVideoInputResumeMs = 0;
+        lastCodecRenderTimeNanos = 0;
+        
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
             legacyInputBuffers = videoDecoder.getInputBuffers();
         }
@@ -660,6 +682,24 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             return -3;
         }
 
+        // Apply the user's low-latency fix mode before the decoder is configured.
+        // This must happen before setDecoderLowLatencyOptions() is called below.
+        MediaCodecHelper.setHevcLowLatencyFixMode(prefs != null ? prefs.lowLatencyFixMode
+                : PreferenceConfiguration.LOW_LATENCY_FIX_MODE_SAFE);
+
+        // NB: The stall watchdog stays armed based on the device match alone, independent
+        // of the fix mode. In the bisection test modes and with the fix disabled, the
+        // watchdog is the safety net that recovers from freezes / 0 FPS states without
+        // requiring an app restart.
+        affectedAmlogicHevcDecoder =
+                "video/hevc".equals(mimeType)
+                        && MediaCodecHelper.isHevcLowLatencyBrokenAmlogicDecoder(selectedDecoderInfo);
+        
+        if (affectedAmlogicHevcDecoder) {
+            LimeLog.info("Enabling Amlogic HEVC stall watchdog for " + selectedDecoderInfo.getName() +
+                    " (low-latency fix mode: " + MediaCodecHelper.getHevcLowLatencyFixModeName() + ")");
+        }
+        
         adaptivePlayback = MediaCodecHelper.decoderSupportsAdaptivePlayback(selectedDecoderInfo, mimeType);
         fusedIdrFrame = MediaCodecHelper.decoderSupportsFusedIdrFrame(selectedDecoderInfo, mimeType);
 
@@ -687,6 +727,18 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             videoDecoder.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
                 @Override
                 public void onFrameRendered(MediaCodec mediaCodec, long presentationTimeUs, long renderTimeNanos) {
+                    if (lastCodecRenderTimeNanos != 0) {
+    long renderGapNanos = renderTimeNanos - lastCodecRenderTimeNanos;
+
+    if (renderGapNanos > 25_000_000L) {
+        LimeLog.warning(
+                "CODEC_RENDER_GAP_MS=" +
+                (renderGapNanos / 1_000_000.0)
+        );
+    }
+}
+
+lastCodecRenderTimeNanos = renderTimeNanos;
                     long delta = (renderTimeNanos / 1000000L) - (presentationTimeUs / 1000);
                     if (delta >= 0 && delta < 1000) {
                         if (USE_FRAME_RENDER_TIME) {
@@ -750,15 +802,21 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     }
                 }
 
-                // We don't count flushes as codec recovery attempts
+                // Watchdog-initiated recoveries should not consume the recovery budget
+                // reserved for actual MediaCodec exceptions.
                 if (codecRecoveryType.get() != CR_RECOVERY_TYPE_NONE) {
-                    codecRecoveryAttempts++;
-                    LimeLog.info("Codec recovery attempt: "+codecRecoveryAttempts);
+                    if (watchdogRecoveryRequested) {
+                        LimeLog.info("Amlogic watchdog decoder recovery");
+                    }
+                    else {
+                        codecRecoveryAttempts++;
+                        LimeLog.info("Codec recovery attempt: " + codecRecoveryAttempts);
+                    }
                 }
 
-                // For "recoverable" exceptions, we can just stop, reconfigure, and restart.
+                // For restart recovery, stop, reconfigure, and restart the existing codec instance.
                 if (codecRecoveryType.get() == CR_RECOVERY_TYPE_RESTART) {
-                    LimeLog.warning("Trying to restart decoder after CodecException");
+                    LimeLog.warning("Trying to restart decoder during codec recovery");
                     try {
                         videoDecoder.stop();
                         configureAndStartDecoder(configuredFormat);
@@ -778,10 +836,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     }
                 }
 
-                // For "non-recoverable" exceptions on L+, we can call reset() to recover
-                // without having to recreate the entire decoder again.
+                // For reset recovery on L+, reset and reconfigure the existing codec instance
+                // without having to recreate the decoder.
                 if (codecRecoveryType.get() == CR_RECOVERY_TYPE_RESET && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    LimeLog.warning("Trying to reset decoder after CodecException");
+                    LimeLog.warning("Trying to reset decoder during codec recovery");
                     try {
                         videoDecoder.reset();
                         configureAndStartDecoder(configuredFormat);
@@ -803,7 +861,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 // If we _still_ haven't managed to recover, go for the nuclear option and just
                 // throw away the old decoder and reinitialize a new one from scratch.
                 if (codecRecoveryType.get() == CR_RECOVERY_TYPE_RESET) {
-                    LimeLog.warning("Trying to recreate decoder after CodecException");
+                    LimeLog.warning("Trying to recreate decoder during codec recovery");
                     videoDecoder.release();
 
                     try {
@@ -827,7 +885,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                         throw new RendererException(this, e);
                     }
                 }
-
+                
+                // The current recovery cycle is complete.
+                watchdogRecoveryRequested = false;
+                
                 // Wake all quiesced threads and allow them to begin work again
                 codecRecoveryThreadQuiescedFlags = 0;
                 codecRecoveryMonitor.notifyAll();
@@ -876,6 +937,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
             // We can attempt a recovery or reset at this stage to try to start decoding again
             if (codecRecoveryAttempts < CR_MAX_TRIES) {
+                // A real MediaCodec exception now owns this recovery.
+                watchdogRecoveryRequested = false;
                 // If the exception is non-recoverable or we already require a reset, perform a reset.
                 // If we have no prior unrecoverable failure, we will try a restart instead.
                 if (codecExc.isRecoverable()) {
@@ -919,6 +982,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             //
             // NB: CodecException is an IllegalStateException, so we must check for it first.
             if (codecRecoveryAttempts < CR_MAX_TRIES) {
+                // A real MediaCodec failure now owns this recovery.
+                watchdogRecoveryRequested = false;
+                
                 if (codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_NONE, CR_RECOVERY_TYPE_RESET)) {
                     LimeLog.info("Decoder requires reset for IllegalStateException");
                     e.printStackTrace();
@@ -977,51 +1043,64 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             return;
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            frameTimeNanos -= activity.getWindowManager().getDefaultDisplay().getAppVsyncOffsetNanos();
-        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                frameTimeNanos -= activity.getWindowManager().getDefaultDisplay().getAppVsyncOffsetNanos();
+            }
 
-        // Don't render unless a new frame is due. This prevents microstutter when streaming
-        // at a frame rate that doesn't match the display (such as 60 FPS on 120 Hz).
-        long actualFrameTimeDeltaNs = frameTimeNanos - lastRenderedFrameTimeNanos;
-        long expectedFrameTimeDeltaNs = 800000000 / refreshRate; // within 80% of the next frame
-        if (actualFrameTimeDeltaNs >= expectedFrameTimeDeltaNs) {
-            // Render up to one frame when in frame pacing mode.
-            //
-            // NB: Since the queue limit is 2, we won't starve the decoder of output buffers
-            // by holding onto them for too long. This also ensures we will have that 1 extra
-            // frame of buffer to smooth over network/rendering jitter.
-            Integer nextOutputBuffer = outputBufferQueue.poll();
-            if (nextOutputBuffer != null) {
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                        videoDecoder.releaseOutputBuffer(nextOutputBuffer, frameTimeNanos);
-                    }
-                    else {
-                        videoDecoder.releaseOutputBuffer(nextOutputBuffer, true);
-                    }
-
-                    lastRenderedFrameTimeNanos = frameTimeNanos;
-                    activeWindowVideoStats.totalFramesRendered++;
-                } catch (IllegalStateException ignored) {
+            // Don't render unless a new frame is due. This prevents microstutter when streaming
+            // at a frame rate that doesn't match the display (such as 60 FPS on 120 Hz).
+            long actualFrameTimeDeltaNs = frameTimeNanos - lastRenderedFrameTimeNanos;
+            long expectedFrameTimeDeltaNs = 800000000 / refreshRate; // within 80% of the next frame
+            if (actualFrameTimeDeltaNs >= expectedFrameTimeDeltaNs) {
+                // Render up to one frame when in frame pacing mode.
+                //
+                // NB: Since the queue limit is 2, we won't starve the decoder of output buffers
+                // by holding onto them for too long. This also ensures we will have that 1 extra
+                // frame of buffer to smooth over network/rendering jitter.
+                Integer nextOutputBuffer = outputBufferQueue.poll();
+                if (nextOutputBuffer != null) {
                     try {
-                        // Try to avoid leaking the output buffer by releasing it without rendering
-                        videoDecoder.releaseOutputBuffer(nextOutputBuffer, false);
-                    } catch (IllegalStateException e) {
-                        // This will leak nextOutputBuffer, but there's really nothing else we can do
-                        e.printStackTrace();
-                        handleDecoderException(e);
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                            videoDecoder.releaseOutputBuffer(nextOutputBuffer, frameTimeNanos);
+                        }
+                        else {
+                            videoDecoder.releaseOutputBuffer(nextOutputBuffer, true);
+                        }
+
+                        lastRenderedFrameTimeNanos = frameTimeNanos;
+                        activeWindowVideoStats.totalFramesRendered++;
+                    } catch (IllegalStateException ignored) {
+                        try {
+                            // Try to avoid leaking the output buffer by releasing it without rendering
+                            videoDecoder.releaseOutputBuffer(nextOutputBuffer, false);
+                        } catch (IllegalStateException e) {
+                            // This will leak nextOutputBuffer, but there's really nothing else we can do
+                            e.printStackTrace();
+                            handleDecoderException(e);
+                        }
                     }
                 }
             }
+
+            // Attempt codec recovery even if we have nothing to render right now. Recovery can still
+            // be required even if the codec died before giving any output.
+            doCodecRecoveryIfRequired(CR_FLAG_CHOREOGRAPHER);
+        } catch (RendererException e) {
+            // RendererException indicates an unrecoverable decoder failure. The crashListener has
+            // already been notified when this was thrown, so rethrow it to preserve the original
+            // fatal-crash behavior instead of silently retrying forever.
+            throw e;
+        } catch (Exception e) {
+            // Catch any other unexpected exceptions to prevent the Choreographer callback chain
+            // from breaking due to transient/recoverable failures.
+            LimeLog.warning("Exception in doFrame: "+e.getMessage());
+            e.printStackTrace();
+        } finally {
+            // Request another callback for next frame
+            // This must always be called to maintain the callback chain, even if an exception occurred
+            Choreographer.getInstance().postFrameCallback(this);
         }
-
-        // Attempt codec recovery even if we have nothing to render right now. Recovery can still
-        // be required even if the codec died before giving any output.
-        doCodecRecoveryIfRequired(CR_FLAG_CHOREOGRAPHER);
-
-        // Request another callback for next frame
-        Choreographer.getInstance().postFrameCallback(this);
     }
 
     private void startChoreographerThread() {
@@ -1044,6 +1123,73 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         });
     }
 
+    private boolean requestAmlogicHevcRestart(String reason) {
+        if (!affectedAmlogicHevcDecoder || !foreground || stopping ||
+                codecRecoveryType.get() != CR_RECOVERY_TYPE_NONE) {
+            return false;
+        }
+    
+        long now = SystemClock.uptimeMillis();
+    
+        if (lastSilentStallRecoveryMs != 0 &&
+                now - lastSilentStallRecoveryMs < AMLOGIC_HEVC_RECOVERY_COOLDOWN_MS) {
+            return false;
+        }
+    
+        synchronized (codecRecoveryMonitor) {
+            if (codecRecoveryType.compareAndSet(
+                    CR_RECOVERY_TYPE_NONE,
+                    CR_RECOVERY_TYPE_RESTART)) {
+        
+                watchdogRecoveryRequested = true;
+                lastSilentStallRecoveryMs = now;
+        
+                LimeLog.warning(
+                        "Amlogic HEVC decoder stall detected (" +
+                        reason +
+                        "); requesting decoder restart");
+        
+                return true;
+            }
+        }
+    
+        return false;
+    }
+    
+    private void checkForSilentAmlogicHevcOutputStall() {
+        if (!affectedAmlogicHevcDecoder ||
+                !foreground ||
+                stopping ||
+                codecRecoveryType.get() != CR_RECOVERY_TYPE_NONE ||
+                lastVideoInputQueuedMs == 0 ||
+                lastVideoInputResumeMs == 0) {
+            return;
+        }
+    
+        long now = SystemClock.uptimeMillis();
+        
+        long inputGapMs = now - lastVideoInputQueuedMs;
+        
+        // Ignore periods where no compressed video input was being supplied.
+        // Measure the stall only from the newer of the last decoder output or
+        // the most recent point where video input resumed.
+        long outputBaselineMs =
+                Math.max(lastVideoOutputDequeuedMs, lastVideoInputResumeMs);
+        
+        long outputGapMs = now - outputBaselineMs;
+    
+        // Input is still reaching MediaCodec, but decoded output has stopped.
+        // Do not restart for a host/network pause where compressed input also stops.
+        if (inputGapMs <= AMLOGIC_HEVC_ACTIVE_INPUT_WINDOW_MS &&
+                outputGapMs >= AMLOGIC_HEVC_STALL_TIMEOUT_MS) {
+    
+            requestAmlogicHevcRestart(
+                    "input active, no decoder output for " +
+                    outputGapMs +
+                    " ms");
+        }
+    }
+    
     private void startRendererThread()
     {
         rendererThread = new Thread() {
@@ -1055,6 +1201,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                         // Try to output a frame
                         int outIndex = videoDecoder.dequeueOutputBuffer(info, 50000);
                         if (outIndex >= 0) {
+                            lastVideoOutputDequeuedMs = SystemClock.uptimeMillis();
+                        
                             long presentationTimeUs = info.presentationTimeUs;
                             int lastIndex = outIndex;
 
@@ -1107,7 +1255,16 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                 // refresh rate).
                                 if (outputBufferQueue.size() == OUTPUT_BUFFER_QUEUE_LIMIT) {
                                     try {
-                                        videoDecoder.releaseOutputBuffer(outputBufferQueue.take(), false);
+                                        // Use poll with timeout to avoid blocking indefinitely if the consumer
+                                        // thread is not processing frames (which can happen with HEVC decoders).
+                                        // A 100ms timeout gives the Choreographer callback time to process frames.
+                                        // A null return here means some other consumer (the Choreographer
+                                        // callback) already drained the queue below the limit while we were
+                                        // waiting, so the queue already has room and it's safe to proceed.
+                                        Integer oldBuffer = outputBufferQueue.poll(100, TimeUnit.MILLISECONDS);
+                                        if (oldBuffer != null) {
+                                            videoDecoder.releaseOutputBuffer(oldBuffer, false);
+                                        }
                                     } catch (InterruptedException e) {
                                         // We're shutting down, so we can just drop this buffer on the floor
                                         // and it will be reclaimed when the codec is released.
@@ -1130,6 +1287,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                         } else {
                             switch (outIndex) {
                                 case MediaCodec.INFO_TRY_AGAIN_LATER:
+                                    checkForSilentAmlogicHevcOutputStall();
                                     break;
                                 case MediaCodec.INFO_OUTPUT_FORMAT_CHANGED:
                                     LimeLog.info("Output format changed");
@@ -1166,8 +1324,27 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
         try {
             // If we don't have an input buffer index yet, fetch one now
-            while (nextInputBufferIndex < 0 && !stopping) {
+            while (nextInputBufferIndex < 0 &&
+                    !stopping &&
+                    codecRecoveryType.get() == CR_RECOVERY_TYPE_NONE) {
+            
                 nextInputBufferIndex = videoDecoder.dequeueInputBuffer(10000);
+            
+                if (nextInputBufferIndex < 0 &&
+                        affectedAmlogicHevcDecoder &&
+                        SystemClock.uptimeMillis() - startTime >= AMLOGIC_HEVC_STALL_TIMEOUT_MS) {
+            
+                    long stallTimeMs = SystemClock.uptimeMillis() - startTime;
+            
+                    // Allow the input thread to leave this loop and participate in
+                    // Moonlight's existing codec recovery mechanism.
+                    if (requestAmlogicHevcRestart(
+                            "no input buffer for " +
+                            stallTimeMs +
+                            " ms")) {
+                        break;
+                    }
+                }
             }
 
             // Get the backing ByteBuffer for the input buffer index
@@ -1338,7 +1515,21 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             videoDecoder.queueInputBuffer(nextInputBufferIndex,
                     0, nextInputBuffer.position(),
                     timestampUs, codecFlags);
-
+                    
+            if ((codecFlags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                long now = SystemClock.uptimeMillis();
+            
+                // Start a new output-stall observation window whenever real video input
+                // resumes after being inactive. Time spent without decoder input must not
+                // be counted as time that the decoder failed to produce output.
+                if (lastVideoInputQueuedMs == 0 ||
+                        now - lastVideoInputQueuedMs > AMLOGIC_HEVC_ACTIVE_INPUT_WINDOW_MS) {
+                    lastVideoInputResumeMs = now;
+                }
+            
+                lastVideoInputQueuedMs = now;
+            }
+            
             // We need a new buffer now
             nextInputBufferIndex = -1;
             nextInputBuffer = null;
@@ -1443,21 +1634,43 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 float decodeTimeMs = (float)lastTwo.decoderTimeMs / lastTwo.totalFramesReceived;
                 long rttInfo = MoonBridge.getEstimatedRttInfo();
                 StringBuilder sb = new StringBuilder();
-                sb.append(context.getString(R.string.perf_overlay_streamdetails, initialWidth + "x" + initialHeight, fps.totalFps)).append('\n');
-                sb.append(context.getString(R.string.perf_overlay_decoder, decoder)).append('\n');
-                sb.append(context.getString(R.string.perf_overlay_incomingfps, fps.receivedFps)).append('\n');
-                sb.append(context.getString(R.string.perf_overlay_renderingfps, fps.renderedFps)).append('\n');
-                sb.append(context.getString(R.string.perf_overlay_netdrops,
-                        (float)lastTwo.framesLost / lastTwo.totalFrames * 100)).append('\n');
-                sb.append(context.getString(R.string.perf_overlay_netlatency,
-                        (int)(rttInfo >> 32), (int)rttInfo)).append('\n');
-                if (lastTwo.framesWithHostProcessingLatency > 0) {
-                    sb.append(context.getString(R.string.perf_overlay_hostprocessinglatency,
-                            (float)lastTwo.minHostProcessingLatency / 10,
-                            (float)lastTwo.maxHostProcessingLatency / 10,
-                            (float)lastTwo.totalHostProcessingLatency / 10 / lastTwo.framesWithHostProcessingLatency)).append('\n');
+                if (prefs.enablePerfOverlayMini) {
+                    long rxBytes = TrafficStats.getUidRxBytes(Process.myUid());
+                    long txBytes = TrafficStats.getUidTxBytes(Process.myUid());
+                    if (rxBytes != TrafficStats.UNSUPPORTED && txBytes != TrafficStats.UNSUPPORTED) {
+                        long netDataBytes = rxBytes + txBytes;
+                        if (lastNetDataBytes != 0) {
+                            float kbPerSec = (netDataBytes - lastNetDataBytes) / 1024f;
+                            if (kbPerSec >= 1000f) {
+                                sb.append("BW: ").append(String.format("%.1f", kbPerSec / 1024f)).append(" M/s\n");
+                            }
+                            else {
+                                sb.append("BW: ").append(String.format("%.1f", kbPerSec)).append(" K/s\n");
+                            }
+                        }
+                        lastNetDataBytes = netDataBytes;
+                    }
+                    sb.append("PL: ").append(String.format("%.0f", (float)lastTwo.framesLost / lastTwo.totalFrames * 100)).append("%\n");
+                    sb.append("Net: ").append((int)(rttInfo >> 32)).append("ms | Dec: ").append(String.format("%.1f", decodeTimeMs)).append("ms\n");
+                    sb.append(String.format("%.2f", fps.totalFps)).append(" FPS");
                 }
-                sb.append(context.getString(R.string.perf_overlay_dectime, decodeTimeMs));
+                else {
+                    sb.append(context.getString(R.string.perf_overlay_streamdetails, initialWidth + "x" + initialHeight, fps.totalFps)).append('\n');
+                    sb.append(context.getString(R.string.perf_overlay_decoder, decoder)).append('\n');
+                    sb.append(context.getString(R.string.perf_overlay_incomingfps, fps.receivedFps)).append('\n');
+                    sb.append(context.getString(R.string.perf_overlay_renderingfps, fps.renderedFps)).append('\n');
+                    sb.append(context.getString(R.string.perf_overlay_netdrops,
+                            (float)lastTwo.framesLost / lastTwo.totalFrames * 100)).append('\n');
+                    sb.append(context.getString(R.string.perf_overlay_netlatency,
+                            (int)(rttInfo >> 32), (int)rttInfo)).append('\n');
+                    if (lastTwo.framesWithHostProcessingLatency > 0) {
+                        sb.append(context.getString(R.string.perf_overlay_hostprocessinglatency,
+                                (float)lastTwo.minHostProcessingLatency / 10,
+                                (float)lastTwo.maxHostProcessingLatency / 10,
+                                (float)lastTwo.totalHostProcessingLatency / 10 / lastTwo.framesWithHostProcessingLatency)).append('\n');
+                    }
+                    sb.append(context.getString(R.string.perf_overlay_dectime, decodeTimeMs));
+                }
                 perfListener.onPerfUpdate(sb.toString());
             }
 

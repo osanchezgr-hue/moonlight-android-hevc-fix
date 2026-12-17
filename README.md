@@ -1,44 +1,83 @@
-# Moonlight Android - Xiaomi TV Stick HEVC Fix
+# Moonlight HEVC+Keys Recovery R1
 
-A patched build of Moonlight Android that fixes extremely low FPS /
-slideshow-like HEVC streaming on Xiaomi TV Stick MiTV-AYFR0 running Android TV 14.
+Experimental Android TV build. Separate package `com.limelight.hevckeys.recovery.debug` with its own preferences, pairing and keyboard accessibility service.
 
-## Symptoms
+- Video and native base: [sven253 beta-20260905-19](https://github.com/sven253/moonlight-android-homatics-box-4k-pro-v2/tree/77c14d15899094bfe87e4d759c97e564400598b4), including the Amlogic HEVC restart watchdog and its pinned moonlight-common-c revision.
+- Keyboard, Print Screen, artwork and signing lineage: [HEVC+Keys .4](https://github.com/osanchezgr-hue/moonlight-android-hevc-fix/tree/5e8d1e7631b7cc3f75ea32dad36624493ff839bc).
+- R1 tests the upstream recovery path. The earlier experimental manual and automatic IDR shortcuts are excluded. Device validation pending.
 
-- H.264 works normally
-- HEVC video files in VLC work normally
-- Moonlight HEVC stream runs at ~0-1 visible FPS
-- Moonlight statistics may incorrectly report normal rendering FPS
-- Decoder: c2.amlogic.hevc.decoder
+## Upstream notes
 
-## Cause
+<p align="center"><strong>Moonlight Android Fork for Homatics Box 4K Pro V2</strong></p>
 
-The issue is triggered by Android MediaCodec low-latency mode
-on the Amlogic HEVC decoder.
+# Based on Moonlight Android Fork for Mi TV Stick 4K Gen 2 and Mi TV Box S 3rd Gen of [Farnsworth3010](https://github.com/farnsworth3010/moonlight-android-mi-tv-stick-gen-2)
 
-## Fix
 
-Disable MediaCodec low-latency options for HEVC on MiTV-AYFR0.
+This repository is a fork of **Moonlight Android Fork of Farnsworth3010** with device-focused fixes for **Mi TV Stick 4K Gen 2**, **Mi TV Box S 3rd Gen** and **Homatics Box 4K Pro V2** mainly for:
 
-RFI remains enabled and all H.264 behavior remains unchanged.
+- HEVC streaming stability/compatibility (including slideshow fix during HEVC streaming)
+- GPU composition behavior on Android TV
+
+## What is changed in this fork
+
+The fork includes patches around:
+
+- HEVC low-latency decoder option handling on affected Xiaomi/Amlogic devices 
+- HEVC decoder/RFI behavior tuning for Android TV
+- **Slideshow (image freezing) fix during HEVC streaming on Xiaomi Mi TV Stick Gen 2, Mi TV Box S 3rd Gen and Homatics Box 4K Pro V2 running Android TV 14**
+- GPU composition forcing logic to reduce stutter scenarios on TV sticks
+- Additional renderer/frame-pacing enhancements
+- Add support for Homatics Box 4K Pro V2
+- Original Moonlight Icons
+
+
+## Default settings in this fork
+
+Current defaults are tuned for the target device profile:
+
+- Resolution: **Full HD (1920x1080)**
+- Codec preference: **HEVC**
+- Frame pacing: **Balanced**
+- Android TV force GPU composition: **Disabled**
 
 ## Tested configuration
 
-- Xiaomi TV Stick
-- Model: MiTV-AYFR0
-- Android TV 14
-- Decoder: c2.amlogic.hevc.decoder
-- HEVC 1920x1080 60 FPS
+Validated on:
+
+- Device: **Homatics Box 4K Pro V2**
+- Streaming profile: **4K 60 FPS**
+- Frame pacing: **Balanced**
+- Android TV force GPU composition: **Disabled**
 - Sunshine + Moonlight
 
-## Modification notice
+Low-latency mode can cause freezes on some affected configurations.
 
-Modified on 2026-07-28.
+## Known issues
+Mi TV Stick / Box:
+- Streaming can still hang at random times.
+- Smoothness may degrade when the large performance stats overlay is enabled.
 
-This fork modifies Moonlight Android to disable MediaCodec low-latency
-options for HEVC on Xiaomi TV Stick MiTV-AYFR0 to work around severe
-HEVC frame rendering issues on Android TV 14.
+Homatics:
+- Streaming can still hang at random times
 
-## Disclaimer
+## TV settings recommendations
 
-Unofficial build. Not affiliated with the Moonlight project.
+To reduce latency, it is recommended to:
+
+- Enable **Game Mode** on your TV.
+- Disable **Auto Motion Plus** (or equivalent frame interpolation/motion smoothing features).
+
+## Credits
+
+- [Moonlight Android](https://github.com/moonlight-stream/moonlight-android)
+- [Sunshine](https://github.com/LizardByte/Sunshine)
+- [Vibepollo](https://github.com/Nonary/Vibepollo)
+- [Nun-z/moonlight-android](https://github.com/Nun-z/moonlight-android)
+- [Viktsolovevwork278/moonlight-android-hevc-fix](https://github.com/Viktsolovevwork278/moonlight-android-hevc-fix)
+- [Farnsworth3010/moonlight-android-mi-tv-stick-gen-2](https://github.com/farnsworth3010/moonlight-android-mi-tv-stick-gen-2)
+
+## Development note
+In the release verison i hust changed AppIcons back to moonlight default and added support for Homatics Box 4K Pro V2.
+
+## Beta
+I added a watchdog to detect freezes and restart the decoder and added this patch https://github.com/moonlight-stream/moonlight-common-c/pull/147. Coded with Ai. No known issues with beta but still testig! Android TV force GPU composition have to be disabled to stop freezes.
